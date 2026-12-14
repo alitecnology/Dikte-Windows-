@@ -1,4 +1,4 @@
-name: Publish web app and build Android APK
+name: Build Android APK
 
 on:
   push:
@@ -9,41 +9,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: suara-pages
-  cancel-in-progress: false
+  group: android-apk-build
+  cancel-in-progress: true
 
 jobs:
-  publish-web:
-    name: Publish live website
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    outputs:
-      page_url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Configure GitHub Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload website
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: www
-
-      - name: Deploy website
-        id: deployment
-        uses: actions/deploy-pages@v4
-
   build-apk:
-    name: Build WebView APK
-    needs: publish-web
+    name: Build Android APK
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -59,13 +31,10 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Install Capacitor
+      - name: Install dependencies
         run: npm install --no-audit --no-fund
 
-      - name: Configure app to load the published website
-        run: node scripts/configure-remote-site.mjs "${{ needs.publish-web.outputs.page_url }}"
-
-      - name: Generate Android project
+      - name: Generate Android project with bundled app files
         run: npx cap add android
 
       - name: Add Android internet and microphone permissions
@@ -74,12 +43,13 @@ jobs:
       - name: Build debug APK
         run: |
           cd android
+          chmod +x gradlew
           ./gradlew --no-daemon assembleDebug
 
-      - name: Upload APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: suara-webview-debug-apk
+          name: suara-ultimate-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
