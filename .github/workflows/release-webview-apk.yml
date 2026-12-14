@@ -20,6 +20,13 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Extract app files from uploaded archive
+        run: |
+          test -f "Dikte Windows.zip" || { echo 'ERROR: Dikte Windows.zip was not found.'; exit 1; }
+          unzip -o "Dikte Windows.zip" package.json capacitor.config.json 'scripts/*' 'www/*'
+          test -f package.json
+          test -f www/index.html
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
