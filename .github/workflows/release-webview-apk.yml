@@ -20,6 +20,30 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
+      - name: Locate app project folder
+        shell: bash
+        run: |
+          PROJECT_DIR=""
+          while IFS= read -r file; do
+            DIR="$(dirname "$file")"
+            if [ -f "$DIR/www/index.html" ] && [ -f "$DIR/capacitor.config.json" ] && [ -f "$DIR/scripts/add-android-permissions.py" ]; then
+              PROJECT_DIR="$DIR"
+              break
+            fi
+          done < <(find . -type f -name package.json -not -path '*/node_modules/*' -not -path '*/android/*' | sort)
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: Cannot find the app folder. It must contain package.json, capacitor.config.json, www/index.html, and scripts/add-android-permissions.py."
+            echo "Repository files at top level:"
+            ls -la
+            exit 1
+          fi
+
+          PROJECT_DIR="${PROJECT_DIR#./}"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Found app project in: $PROJECT_DIR"
+          ls -la "$PROJECT_DIR"
+
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
@@ -32,17 +56,20 @@ jobs:
           java-version: 17
 
       - name: Install dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
         run: npm install --no-audit --no-fund
 
-      - name: Generate Android project with bundled app files
+      - name: Generate Android project
+        working-directory: ${{ env.PROJECT_DIR }}
         run: npx cap add android
 
       - name: Add Android internet and microphone permissions
+        working-directory: ${{ env.PROJECT_DIR }}
         run: python3 scripts/add-android-permissions.py android/app/src/main/AndroidManifest.xml
 
       - name: Build debug APK
+        working-directory: ${{ env.PROJECT_DIR }}/android
         run: |
-          cd android
           chmod +x gradlew
           ./gradlew --no-daemon assembleDebug
 
@@ -50,6 +77,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: suara-ultimate-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
