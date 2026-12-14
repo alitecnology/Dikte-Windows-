@@ -1,10 +1,12 @@
-# Workflow Suara Ultimate: terbitkan folder www/ ke GitHub Pages,
-# lalu bangun APK debug yang membuka situs Pages itu (WebView).
+# Workflow Suara Ultimate: bangun APK debug (Android) dari proyek ini.
+# Tanpa GitHub Pages. Isi web (folder www) dimasukkan langsung ke dalam APK.
 #
 # Simpan di repository sebagai:  .github/workflows/release-webview-apk.yml
-# Syarat sekali saja: Settings > Pages > Source = "GitHub Actions".
+#
+# Folder proyek dicari otomatis, jadi tetap jalan walau file diunggah
+# di dalam sub-folder, tanpa folder www, atau masih berupa file ZIP.
 
-name: Publish web app and build Android APK
+name: Build Android APK
 
 on:
   push:
@@ -15,57 +17,53 @@ permissions:
   contents: read
 
 concurrency:
-  group: suara-webview-pages-and-apk
+  group: android-apk-build
   cancel-in-progress: false
 
 jobs:
-  # Tahap 1: terbitkan isi www/ sebagai situs GitHub Pages.
-  deploy-web:
-    name: Publish web app to GitHub Pages
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    outputs:
-      page_url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-
-      - name: Verify web app files
-        run: |
-          test -f www/index.html || { echo "ERROR: www/index.html tidak ditemukan di root repository."; exit 1; }
-
-      - name: Configure Pages
-        uses: actions/configure-pages@v6
-
-      - name: Upload www as Pages artifact
-        uses: actions/upload-pages-artifact@v5
-        with:
-          path: www
-
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v5
-
-  # Tahap 2: bangun APK debug yang memuat alamat situs dari tahap 1.
   build-apk:
     name: Build Android APK
-    needs: deploy-web
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions:
-      contents: read
-    env:
-      PAGE_URL: ${{ needs.deploy-web.outputs.page_url }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
+
+      - name: Find project folder
+        id: find
+        run: |
+          set -e
+
+          # Kalau belum ada index.html sama sekali tapi ada file ZIP, ekstrak dulu.
+          if [ -z "$(find . -name index.html -not -path './.git/*' -not -path '*/node_modules/*' -print -quit)" ]; then
+            ZIP="$(find . -maxdepth 2 -iname '*.zip' -not -path './.git/*' -print -quit)"
+            if [ -n "$ZIP" ]; then
+              echo "Mengekstrak $ZIP"
+              mkdir -p _dari_zip
+              unzip -q -o "$ZIP" -d _dari_zip
+            fi
+          fi
+
+          # Cari folder yang berisi www/index.html (yang paling dekat dengan root).
+          INDEX="$(find . -type f -path '*/www/index.html' -not -path './.git/*' -not -path '*/node_modules/*' -printf '%d %p\n' | sort -n | head -n 1 | cut -d' ' -f2-)"
+          if [ -n "$INDEX" ]; then
+            DIR="$(dirname "$(dirname "$INDEX")")"
+          else
+            # Tidak ada folder www: pakai index.html yang ada, lalu buat folder www sendiri.
+            INDEX="$(find . -type f -name index.html -not -path './.git/*' -not -path '*/node_modules/*' -printf '%d %p\n' | sort -n | head -n 1 | cut -d' ' -f2-)"
+            if [ -z "$INDEX" ]; then
+              echo "ERROR: index.html tidak ditemukan di repository. Isi repository:"
+              find . -maxdepth 3 -not -path './.git/*' | sort | head -n 100
+              exit 1
+            fi
+            DIR="$(dirname "$INDEX")"
+            mkdir -p "$DIR/www"
+            cp "$DIR"/*.html "$DIR/www/"
+          fi
+
+          echo "Proyek ditemukan di: $DIR"
+          ls "$DIR/www"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node.js
         uses: actions/setup-node@v6
@@ -78,28 +76,57 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Prepare Capacitor project
+        working-directory: ${{ steps.find.outputs.dir }}
+        run: |
+          set -e
+          [ -f package.json ] || echo '{"name":"suara-ultimate-android","version":"1.0.0","private":true,"dependencies":{"@capacitor/android":"6.2.1","@capacitor/core":"6.2.1"},"devDependencies":{"@capacitor/cli":"6.2.1"}}' > package.json
+          [ -f capacitor.config.json ] || echo '{"appId":"id.suara.voiceultimate","appName":"Suara Ultimate","webDir":"www"}' > capacitor.config.json
+          # APK harus memakai isi folder www di dalamnya, bukan alamat situs.
+          node -e "const fs=require('fs');const f='capacitor.config.json';const c=JSON.parse(fs.readFileSync(f,'utf8'));delete c.server;c.webDir='www';fs.writeFileSync(f,JSON.stringify(c,null,2)+'\n')"
+          cat capacitor.config.json
+
       - name: Install dependencies
+        working-directory: ${{ steps.find.outputs.dir }}
         run: npm install --no-audit --no-fund
 
-      - name: Point the WebView at the published site
-        run: node scripts/configure-remote-site.mjs "$PAGE_URL"
-
       - name: Generate Android project
+        working-directory: ${{ steps.find.outputs.dir }}
         run: |
-          npx cap add android
+          [ -d android ] || npx cap add android
           npx cap sync android
 
       - name: Add Android internet and microphone permissions
-        run: python3 scripts/add-android-permissions.py android/app/src/main/AndroidManifest.xml
-
-      - name: Verify the APK loads the published site
+        working-directory: ${{ steps.find.outputs.dir }}
         run: |
-          CFG=android/app/src/main/assets/capacitor.config.json
-          cat "$CFG"
-          grep -q '"url"' "$CFG"
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("android/app/src/main/AndroidManifest.xml")
+          text = path.read_text(encoding="utf-8")
+          index = text.find("<application")
+          if index == -1:
+              raise SystemExit("Tag <application> tidak ditemukan di AndroidManifest.xml")
+
+          needed = [
+              "android.permission.INTERNET",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+          ]
+          add = "".join(
+              f'    <uses-permission android:name="{p}" />\n'
+              for p in needed
+              if f'android:name="{p}"' not in text
+          )
+          if add:
+              line_start = text.rfind("\n", 0, index) + 1
+              text = text[:line_start] + add + text[line_start:]
+              path.write_text(text, encoding="utf-8")
+          print(path.read_text(encoding="utf-8"))
+          PY
 
       - name: Build debug APK
-        working-directory: android
+        working-directory: ${{ steps.find.outputs.dir }}/android
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon assembleDebug
@@ -107,15 +134,12 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v7
         with:
-          name: suara-webview-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: suara-ultimate-debug-apk
+          path: ${{ steps.find.outputs.dir }}/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
 
       - name: Summary
         run: |
-          {
-            echo "### Hasil build"
-            echo "- Situs: $PAGE_URL"
-            echo "- APK: unduh artifact **suara-webview-debug-apk** di bagian Artifacts halaman ini"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "### Hasil build" >> "$GITHUB_STEP_SUMMARY"
+          echo "APK ada di bagian Artifacts halaman ini: suara-ultimate-debug-apk" >> "$GITHUB_STEP_SUMMARY"
